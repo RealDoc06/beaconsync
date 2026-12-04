@@ -35,11 +35,14 @@ pub use anyhow::{Error, Result};
 /// User agent sent to every external API (Modrinth requires a descriptive one).
 pub const USER_AGENT: &str = concat!("BeaconSync/", env!("CARGO_PKG_VERSION"), " (github.com/RealDoc06/beaconsync)");
 
-/// Shared HTTP client configured with our user agent.
+/// Shared HTTP client configured with our user agent. TLS runs on aws-lc-rs, which offers the
+/// post-quantum hybrid X25519MLKEM768 key exchange first (classical X25519 as fallback).
 pub fn http() -> reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {
+            // reqwest picks up the process default; Err only means one is already installed.
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
             reqwest::Client::builder()
                 .user_agent(USER_AGENT)
                 .connect_timeout(std::time::Duration::from_secs(15))
