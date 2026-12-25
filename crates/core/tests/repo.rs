@@ -138,3 +138,24 @@ async fn ignored_files_stop_showing_but_stay_on_disk() {
     repo.commit("v2", "me").await.unwrap();
     assert!(!repo.head_tree().unwrap().unwrap().files.contains_key("config/sodium-options.json"));
 }
+
+#[tokio::test]
+async fn many_files_some_identical_are_saved_and_restored_together() {
+    let (_tmp, repo) = new_repo();
+    // Packs are full of files with the same content (`{}`), which share one stored object.
+    let text = |i: usize| match i {
+        0 => "big".repeat(100_000),
+        _ if i.is_multiple_of(2) => "{}".to_string(),
+        _ => format!("id = {i}"),
+    };
+    for i in 0..200 {
+        write(&repo, &format!("config/f{i}.json"), &text(i));
+    }
+    repo.commit("v1", "me").await.unwrap();
+    fs::remove_dir_all(repo.game_dir().join("config")).unwrap();
+    repo.discard(None, &no_progress).await.unwrap();
+    for i in 0..200 {
+        assert_eq!(read(&repo, &format!("config/f{i}.json")), Some(text(i)));
+    }
+    assert!(repo.status().unwrap().diff.is_empty());
+}
