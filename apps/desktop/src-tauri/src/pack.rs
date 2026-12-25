@@ -15,7 +15,7 @@ use beacon_core::{
     settings::Settings,
     sources::modrinth::{self, ProjectType, Update},
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -168,40 +168,12 @@ pub async fn add_project(app: AppHandle, path: String, project: String, project_
 pub async fn check_updates(path: String) -> Res<Vec<Update>> {
     let repo = open(&path)?;
     let tree = scan(&repo).await?;
-    let (mods, other): (Vec<_>, Vec<_>) = tree.files.clone().into_iter().partition(|(p, _)| is_mod_path(p));
-    let mut out = modrinth::check_updates(&mods, &tree.minecraft, tree.loader.kind).await?;
-    out.extend(modrinth::check_updates(&other, &tree.minecraft, LoaderKind::Vanilla).await?);
-    Ok(out)
+    Ok(repo.check_updates(&tree).await?)
 }
 
-/// The parts of [`Update`] needed to apply it (sent back from the UI).
-#[derive(Deserialize)]
-pub struct UpdateInput {
-    path: String,
-    filename: String,
-    entry: Entry,
-}
-
-/// Downloads the new files and removes the old ones. Disabled mods stay disabled.
 #[tauri::command]
-pub async fn apply_updates(app: AppHandle, path: String, updates: Vec<UpdateInput>) -> Res<()> {
-    let repo = open(&path)?;
-    let mut files = vec![];
-    let mut old = vec![];
-    for u in updates {
-        let folder = u.path.rsplit_once('/').map(|(f, _)| f).unwrap_or("mods");
-        let suffix = if is_disabled(&u.path) { ".disabled" } else { "" };
-        let rel = format!("{folder}/{}{suffix}", u.filename);
-        if rel != u.path {
-            old.push(u.path);
-        }
-        files.push((rel, u.entry));
-    }
-    download_into(&app, &repo, files).await?;
-    for p in old {
-        repo.remove_file(&p).ok();
-    }
-    Ok(())
+pub async fn apply_updates(app: AppHandle, path: String, updates: Vec<Update>) -> Res<()> {
+    Ok(open(&path)?.apply_updates(updates, &progress(&app)).await?)
 }
 
 // ---- changes ----------------------------------------------------------------------------

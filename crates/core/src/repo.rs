@@ -9,8 +9,8 @@ use crate::{
     hash::{self, sha512_file},
     instance,
     merge::{self, Conflict, MergeResult},
-    model::{Commit, Entry, FORMAT, Side, Tree, client_only_path, identity},
-    sources::modrinth,
+    model::{Commit, Entry, FORMAT, LoaderKind, Side, Tree, client_only_path, enabled_path, identity, is_disabled, is_mod_path},
+    sources::modrinth::{self, Update},
     store::{ObjectStore, write_atomic},
 };
 use anyhow::{Context, Result, bail};
@@ -554,6 +554,54 @@ impl Repo {
         let n = learned.len();
         self.stage(learned)?;
         Ok(n)
+    }
+
+    /// Newer versions of the pack's Modrinth files. Only mods have to match the loader.
+    pub async fn check_updates(&self, tree: &Tree) -> Result<Vec<Update>> {
+        let (mods, other): (Vec<_>, Vec<_>) = tree.files.clone().into_iter().partition(|(p, _)| is_mod_path(p));
+        let mut out = modrinth::check_updates(&mods, &tree.minecraft, tree.loader.kind).await?;
+        out.extend(modrinth::check_updates(&other, &tree.minecraft, LoaderKind::Vanilla).await?);
+        Ok(out)
+    }
+
+    /// Downloads the new files, then removes the ones they replace. Disabled mods stay disabled.
+    pub async fn apply_updates(&self, updates: Vec<Update>, on: OnProgress<'_>) -> Result<()> {
+        let game = self.game_dir();
+        let (mut fetch, mut added, mut old) = (HashMap::new(), vec![], vec![]);
+        for u in updates {
+            // Since the check, the file may have been turned on or off, or removed.
+            let enabled = enabled_path(&u.path);
+            let names = [u.path.clone(), enabled.to_string(), format!("{enabled}.disabled")];
+            let Some(path) = names.into_iter().find(|p| game.join(p).is_file()) else { continue };
+            let folder = path.rsplit_once('/').map_or("mods", |(f, _)| f);
+            let suffix = if is_disabled(&path) { ".disabled" } else { "" };
+            let new = format!("{folder}/{}{suffix}", u.filename);
+            let dest = game.join(&new);
+            if new != path {
+                if !dest.exists() {
+                    added.push(new);
+                }
+                old.push(path);
+            }
+            // By place, because two old versions of the same file have one new version.
+            fetch.insert(dest, u.entry);
+        }
+        // First, because a file that keeps its name is replaced even if another download fails.
+        self.stage(fetch.values().cloned())?;
+        let fetch = fetch.into_iter().map(|(dest, e)| (e, dest)).collect();
+        if let Err(e) = Fetcher::default().fetch_many(fetch, on).await {
+            // The ones that did arrive would load next to the versions they were to replace.
+            for path in added {
+                self.remove_file(&path).ok();
+            }
+            return Err(e.context("update cancelled"));
+        }
+        // A jar in use (Minecraft is running) stays, and would load next to its new version: say so.
+        old.retain(|p| self.remove_file(p).is_err() && game.join(p).exists());
+        if !old.is_empty() {
+            bail!("updated, but could not remove the old {}", old.join(", "));
+        }
+        Ok(())
     }
 
     /// Saves the working tree as a new version on the current branch.

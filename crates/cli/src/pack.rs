@@ -340,28 +340,19 @@ pub async fn add(dir: &Path, project: &str) -> Result<()> {
 
 pub async fn updates(dir: &Path, apply: bool) -> Result<()> {
     let repo = find(dir)?;
-    let tree = repo.scan()?;
-    let files: Vec<_> = tree.files.iter().map(|(p, e)| (p.clone(), e.clone())).collect();
-    let ups = modrinth::check_updates(&files, &tree.minecraft, tree.loader.kind).await?;
+    let ups = repo.check_updates(&repo.scan()?).await?;
     if ups.is_empty() {
         ui::ok("Everything is up to date");
         return Ok(());
     }
-    let game = repo.game_dir();
     for u in &ups {
         let name = u.entry.name.as_deref().unwrap_or(&u.path);
         println!("  {name}: {} -> {}", u.current.as_deref().unwrap_or("?"), u.entry.version.as_deref().unwrap_or("?"));
-        if apply {
-            let folder = Path::new(&u.path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "mods".into());
-            let dest = game.join(&folder).join(&u.filename);
-            fetch::download(u.entry.source.as_ref().map(|s| s.url()).unwrap_or_default(), &u.entry.hash, &dest).await?;
-            if game.join(&u.path) != dest {
-                std::fs::remove_file(game.join(&u.path)).ok();
-            }
-        }
     }
     if apply {
-        repo.stage(ups.into_iter().map(|u| u.entry))?;
+        let bar = Bar::new();
+        repo.apply_updates(ups, &|p| bar.update(p)).await?;
+        bar.done();
         ui::ok("Updated. Review with `beacon status` and save.");
     } else {
         ui::info("Run `beacon updates --apply` to install them.");

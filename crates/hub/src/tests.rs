@@ -145,6 +145,71 @@ async fn device_login() {
 }
 
 #[tokio::test]
+async fn updating_mods_keeps_disabled_ones_disabled() {
+    use beacon_core::{
+        fetch::no_progress,
+        instance,
+        model::{Entry, Source},
+        repo,
+        sources::modrinth::Update,
+    };
+    let (tmp, base) = start().await;
+    let register = Credentials { username: "doc".into(), password: "longpassword".into() };
+    let hub = Hub::new(&base, Some(Hub::new(&base, None).register(&register).await.unwrap().token));
+    let dir = tmp.path().join("pack");
+    instance::create(&dir, "Pack", "1.21.1", &Loader::default()).unwrap();
+    let repo = repo::Repo::init(&dir, repo::local_config("Pack")).unwrap();
+    let mods = repo.game_dir().join("mods");
+    std::fs::create_dir_all(&mods).unwrap();
+    let list = || {
+        let names = std::fs::read_dir(&mods).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());
+        let mut names: Vec<_> = names.filter(|n| !n.starts_with('.')).collect();
+        names.sort();
+        names
+    };
+    let old = ["late-1.jar.disabled", "off-1.jar.disabled", "on-0.jar", "on-1.jar", "same.jar.disabled"];
+    for name in old {
+        std::fs::write(mods.join(name), "old").unwrap();
+    }
+    let mut updates = vec![];
+    // Since the check for updates, `late` was turned off and `gone` removed. `on` is there twice.
+    for (path, filename) in [
+        ("on-0.jar", "on-2.jar"),
+        ("on-1.jar", "on-2.jar"),
+        ("off-1.jar.disabled", "off-2.jar"),
+        ("same.jar.disabled", "same.jar"),
+        ("late-1.jar", "late-2.jar"),
+        ("gone-1.jar", "gone-2.jar"),
+    ] {
+        // Any download will do: the hub serves the new file.
+        let bytes = format!("new {filename}").into_bytes();
+        let hash = beacon_core::hash::sha512(&bytes);
+        let source = Some(Source::Url { url: format!("{base}/api/objects/{hash}") });
+        let entry = Entry { source, ..Entry::bare(hash.clone(), bytes.len() as u64) };
+        hub.put_object(&hash, bytes).await.unwrap();
+        updates.push(Update { path: format!("mods/{path}"), current: None, filename: filename.into(), entry });
+    }
+
+    // A download that turns out wrong at its end, when the others are there: none of those stay next
+    // to the mods they were to replace.
+    let big = vec![0; 4 << 20];
+    let hash = beacon_core::hash::sha512(&big);
+    hub.put_object(&hash, big).await.unwrap();
+    let mut broken = updates.clone();
+    broken[2].entry.source = Some(Source::Url { url: format!("{base}/api/objects/{hash}") });
+    assert!(repo.apply_updates(broken, &no_progress).await.is_err());
+    assert_eq!(list(), old);
+    // One that keeps its name may be new already, and then its source is known.
+    let same = std::fs::read_to_string(mods.join("same.jar.disabled")).unwrap();
+    assert!(same == "old" || repo.scan().unwrap().files["mods/same.jar.disabled"].source.is_some());
+
+    repo.apply_updates(updates, &no_progress).await.unwrap();
+    assert_eq!(list(), ["late-2.jar.disabled", "off-2.jar.disabled", "on-2.jar", "same.jar.disabled"]);
+    assert_eq!(std::fs::read_to_string(mods.join("same.jar.disabled")).unwrap(), "new same.jar");
+    assert!(repo.scan().unwrap().files["mods/off-2.jar.disabled"].source.is_some(), "the new files keep their source");
+}
+
+#[tokio::test]
 async fn rolled_back_deploys_are_not_resent() {
     let (_tmp, base) = start().await;
     let auth =
