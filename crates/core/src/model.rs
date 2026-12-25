@@ -185,6 +185,11 @@ pub fn is_disabled(path: &str) -> bool {
     path.ends_with(".disabled")
 }
 
+/// The name `path` gets when it is turned off, or on again if it is off.
+pub fn toggled_path(path: &str) -> String {
+    path.strip_suffix(".disabled").map_or_else(|| format!("{path}.disabled"), str::to_string)
+}
+
 pub fn is_mod_path(path: &str) -> bool {
     let p = enabled_path(path);
     p.starts_with("mods/") && p.ends_with(".jar") && !p[5..].contains('/')

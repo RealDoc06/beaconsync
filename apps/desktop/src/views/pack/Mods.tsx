@@ -1,4 +1,4 @@
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { memo, useMemo, useState } from 'react'
 import {
   CloseIcon,
@@ -160,9 +160,16 @@ const ModRow = memo(function ModRow({
   updating: boolean
 }) {
   const set = useApp((s) => s.set)
+  const qc = useQueryClient()
   const toggle = useAction((enabled: boolean) => call('set_enabled', { path, file: file.path, enabled }), {
     label: file.enabled ? 'Disabling' : 'Enabling',
     invalidate: packKeys(path),
+    // The file is renamed already: show it now instead of after the refetch, which rescans the pack.
+    // Rows are keyed by path, so this one is replaced by a new row that can be switched right away.
+    onSuccess: (renamed, enabled) =>
+      qc.setQueryData<FileRow[]>([...keys.pack(path), 'files'], (rows) =>
+        rows?.map((r) => (r.path === file.path ? { ...r, path: renamed, enabled } : r)),
+      ),
   })
   const side = useAction((s: Side) => call('set_side', { path, file: file.path, side: s }), {
     label: 'Changing side',

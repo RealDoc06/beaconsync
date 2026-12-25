@@ -97,6 +97,32 @@ async fn toggling_a_mod_twice_is_a_noop() {
 }
 
 #[tokio::test]
+async fn turning_a_mod_off_reuses_its_cached_hash() {
+    let (_tmp, repo) = new_repo();
+    write(&repo, "mods/thing.jar", "jar bytes");
+    let jar = |name: &str| repo.game_dir().join("mods").join(name);
+    let age = |name: &str, secs| {
+        let f = fs::File::options().write(true).open(jar(name)).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(secs)).unwrap();
+    };
+    // Old enough to be cached (files written in the last 2 s never are).
+    age("thing.jar", 60);
+    let hash = repo.scan().unwrap().files["mods/thing.jar"].hash.clone();
+
+    // A marker in the cache shows whether the next scan reads it or hashes the file again.
+    let index = repo.root.join(".beacon/index.json");
+    let marker = "f".repeat(128);
+    fs::write(&index, fs::read_to_string(&index).unwrap().replace(&hash, &marker)).unwrap();
+    repo.set_enabled("mods/thing.jar", false).unwrap();
+    assert_eq!(repo.scan().unwrap().files["mods/thing.jar.disabled"].hash, marker);
+
+    // Another file under the old name is not mistaken for the mod that was turned off.
+    write(&repo, "mods/thing.jar", "new bytes");
+    age("thing.jar", 30);
+    assert_eq!(repo.scan().unwrap().files["mods/thing.jar"].hash, beacon_core::hash::sha512(b"new bytes"));
+}
+
+#[tokio::test]
 async fn launch_rewrites_are_not_changes() {
     let (_tmp, repo) = new_repo();
     write(&repo, "config/iris.properties", "#Iris\n#Tue Nov 10 15:23:57 CET 2026\nenableShaders=false\n");
