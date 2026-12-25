@@ -133,7 +133,7 @@ export function ModsTab({ p }: { p: PackInfo }) {
               file={f}
               readOnly={readOnly}
               update={updateFor.get(f.path)}
-              onUpdate={(u) => apply.mutate([u])}
+              onUpdate={apply.mutate}
               updating={apply.isPending}
             />
           ))}
@@ -156,7 +156,7 @@ const ModRow = memo(function ModRow({
   file: FileRow
   readOnly: boolean
   update: ModUpdate | undefined
-  onUpdate: (u: ModUpdate) => void
+  onUpdate: (u: ModUpdate[]) => void
   updating: boolean
 }) {
   const set = useApp((s) => s.set)
@@ -222,7 +222,7 @@ const ModRow = memo(function ModRow({
             small
             variant="primary"
             disabled={updating}
-            onClick={() => onUpdate(update)}
+            onClick={() => onUpdate([update])}
             title={`${update.current ?? ''} → ${update.entry.version ?? ''}`}
           >
             Update

@@ -29,13 +29,6 @@ function groupChanges(files: Change[]) {
 
 export function ChangesTab({ path }: { path: string }) {
   const status = useStatus(path)
-  const [message, setMessage] = useState('')
-  const save = useAction(() => call('save_version', { path, message }), {
-    label: 'Saving version',
-    invalidate: packKeys(path),
-    done: 'Version saved',
-    onSuccess: () => setMessage(''),
-  })
   const undo = useAction((ids: string[] | null) => call('discard', { path, ids }), {
     label: 'Undoing changes',
     invalidate: packKeys(path),
@@ -156,23 +149,7 @@ export function ChangesTab({ path }: { path: string }) {
           </div>
         )}
 
-        <Textarea
-          value={message}
-          onChange={(e) => setMessage(e.target.value)}
-          placeholder="What changed? (optional)"
-          rows={5}
-          className="resize-none"
-        />
-
-        <Button
-          variant="primary"
-          className="w-full"
-          disabled={(empty && !s.merging) || save.isPending}
-          onClick={() => save.mutate(undefined)}
-        >
-          <CheckIcon className="size-3.5" />
-          Save version
-        </Button>
+        <SaveForm path={path} disabled={empty && !s.merging} />
 
         <Button
           variant="danger"
@@ -197,6 +174,32 @@ export function ChangesTab({ path }: { path: string }) {
         </p>
       </aside>
     </div>
+  )
+}
+
+/** Keeps the message to itself, so typing doesn't render every changed file again. */
+function SaveForm({ path, disabled }: { path: string; disabled: boolean }) {
+  const [message, setMessage] = useState('')
+  const save = useAction(() => call('save_version', { path, message }), {
+    label: 'Saving version',
+    invalidate: packKeys(path),
+    done: 'Version saved',
+    onSuccess: () => setMessage(''),
+  })
+  return (
+    <>
+      <Textarea
+        value={message}
+        onChange={(e) => setMessage(e.target.value)}
+        placeholder="What changed? (optional)"
+        rows={5}
+        className="resize-none"
+      />
+      <Button variant="primary" className="w-full" disabled={disabled || save.isPending} onClick={() => save.mutate(undefined)}>
+        <CheckIcon className="size-3.5" />
+        Save version
+      </Button>
+    </>
   )
 }
 
