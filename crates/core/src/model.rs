@@ -190,7 +190,6 @@ pub fn is_mod_path(path: &str) -> bool {
     p.starts_with("mods/") && p.ends_with(".jar") && !p[5..].contains('/')
 }
 
-/// Paths that only matter on the client.
 #[cfg(test)]
 #[test]
 fn unsafe_paths_are_rejected() {
@@ -200,6 +199,7 @@ fn unsafe_paths_are_rejected() {
     assert!(is_safe_path("config/sodium-options.json"));
 }
 
+/// Paths that only matter on the client.
 pub fn client_only_path(path: &str) -> bool {
     ["resourcepacks/", "shaderpacks/", "screenshots/"].iter().any(|p| path.starts_with(p))
 }

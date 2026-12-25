@@ -71,7 +71,6 @@ pub struct Badges {
     update: Option<String>,
 }
 
-/// Per instance state badges, computed lazily per library row.
 /// The instance's Prism icon as a data URL, or null for the placeholder.
 #[tauri::command]
 pub async fn instance_icon(path: String) -> Res<Option<String>> {
@@ -81,6 +80,7 @@ pub async fn instance_icon(path: String) -> Res<Option<String>> {
         .map(|(bytes, mime)| format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))))
 }
 
+/// Per instance state badges, computed lazily per library row.
 #[tauri::command]
 pub async fn instance_badges(path: String) -> Res<Badges> {
     let repo = open(&path)?;
@@ -173,7 +173,7 @@ pub async fn install_modrinth_pack(app: AppHandle, project: String) -> Res<PathB
 pub async fn install_curseforge_pack(app: AppHandle, id: u64) -> Res<PathBuf> {
     let s = Settings::load();
     let cf = CurseForge::new(s.curseforge_key.as_deref())?;
-    let file = cf.files(id, None, None).await?.into_iter().max_by_key(|f| f.id).context("this modpack has no files")?;
+    let file = cf.files(id).await?.into_iter().max_by_key(|f| f.id).context("this modpack has no files")?;
     let tmp = instance::data_dir().join("downloads").join(&file.file_name);
     beacon_core::fetch::download_unverified(&file.url(), &tmp).await?;
     let on = progress(&app);
@@ -199,7 +199,7 @@ pub async fn search_modrinth(
 #[tauri::command]
 pub async fn search_curseforge_packs(query: String) -> Res<Vec<curseforge::Mod>> {
     let cf = CurseForge::new(Settings::load().curseforge_key.as_deref())?;
-    Ok(cf.search(&query, curseforge::CLASS_MODPACKS, None, None).await?)
+    Ok(cf.search(&query, curseforge::CLASS_MODPACKS).await?)
 }
 
 #[tauri::command]
