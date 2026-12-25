@@ -41,6 +41,9 @@ pub async fn fetch_commit(repo: &Repo, hub: &Hub, commit: &str) -> Result<()> {
     Ok(())
 }
 
+/// Objects up to this many bytes are uploaded many at once (see [`push`]).
+const SMALL_OBJECT: u64 = 256 * 1024;
+
 /// Uploads everything reachable from the branch tip that the hub lacks, then moves the
 /// hub's branch. Refuses to overwrite newer remote history unless `force`.
 pub async fn push(repo: &Repo, hub: &Hub, force: bool) -> Result<String> {
@@ -63,11 +66,22 @@ pub async fn push(repo: &Repo, hub: &Hub, force: bool) -> Result<String> {
     };
     let commits: Vec<String> = repo.log(&local, usize::MAX)?.into_iter().map(|e| e.id).filter(|id| !known.contains(id)).collect();
     let missing = hub.missing(repo.objects_for(&commits)?).await?;
-    stream::iter(missing)
-        .map(|h| async move { hub.put_object(&h, repo.store.get(&h)?).await })
-        .buffer_unordered(4)
-        .try_collect::<()>()
-        .await?;
+    // Configs are small, so sending them is mostly waiting on the network: many at once. Bigger
+    // objects are held in memory while they upload, so only a few.
+    let is_small = |h: &String| repo.store.has(h) && std::fs::metadata(repo.store.path(h)).is_ok_and(|m| m.len() <= SMALL_OBJECT);
+    let (small, big): (Vec<_>, Vec<_>) = missing.into_iter().partition(is_small);
+    for (objects, at_once) in [(small, 32), (big, 4)] {
+        stream::iter(objects)
+            .map(|h| async move {
+                // Reading blocks, so off this task: otherwise the objects are still read one by one.
+                let (store, id) = (repo.store.clone(), h.clone());
+                let bytes = tokio::task::spawn_blocking(move || store.get(&id)).await??;
+                hub.put_object(&h, bytes).await
+            })
+            .buffer_unordered(at_once)
+            .try_collect::<()>()
+            .await?;
+    }
     hub.update_ref(&remote.pack, &remote.branch, &RefUpdate { old: remote_tip, new: local.clone(), force }).await?;
     Ok(local)
 }
