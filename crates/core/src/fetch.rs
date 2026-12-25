@@ -4,14 +4,12 @@
 use crate::{hash, model::Entry, store::ObjectStore};
 use anyhow::{Context, Result, bail};
 use futures::{StreamExt, TryStreamExt, stream};
+use rayon::prelude::*;
 use serde::Serialize;
 use sha2::{Digest, Sha512};
 use std::{
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::Mutex,
 };
 use tokio::io::AsyncWriteExt;
 
@@ -27,6 +25,10 @@ pub type OnProgress<'a> = &'a (dyn Fn(Progress) + Send + Sync);
 
 pub fn no_progress(_: Progress) {}
 
+/// Files up to this many bytes are copied on all cores at once: most of their time goes to flushing
+/// them to disk. Bigger ones are held in memory whole, so they aren't.
+pub(crate) const SMALL_FILE: u64 = 256 * 1024;
+
 #[derive(Clone, Debug, Default)]
 pub struct Fetcher {
     pub store: Option<ObjectStore>,
@@ -39,13 +41,17 @@ impl Fetcher {
         Self { store, hub }
     }
 
+    /// Writes `entry` to `dest` (atomically) if the store has it. False means it has to be downloaded.
+    fn copy_stored(&self, entry: &Entry, dest: &Path) -> Result<bool> {
+        let Some(store) = self.store.as_ref().filter(|s| s.has(&entry.hash)) else { return Ok(false) };
+        crate::store::write_atomic(dest, &store.get(&entry.hash)?)?;
+        Ok(true)
+    }
+
     /// Writes `entry` to `dest` (atomically).
     pub async fn fetch_to(&self, entry: &Entry, dest: &Path) -> Result<()> {
-        if let Some(store) = &self.store
-            && store.has(&entry.hash)
-        {
-            let bytes = store.get(&entry.hash)?;
-            return crate::store::write_atomic(dest, &bytes);
+        if self.copy_stored(entry, dest)? {
+            return Ok(());
         }
         if let Some(src) = &entry.source {
             match download(src.url(), &entry.hash, dest).await {
@@ -69,21 +75,32 @@ impl Fetcher {
     /// Fetches many entries with bounded parallelism.
     pub async fn fetch_many(&self, items: Vec<(Entry, PathBuf)>, on: OnProgress<'_>) -> Result<()> {
         let total = items.len();
-        let done = Arc::new(AtomicUsize::new(0));
-        stream::iter(items)
-            .map(|(entry, dest)| {
-                let done = done.clone();
-                async move {
-                    self.fetch_to(&entry, &dest).await.with_context(|| format!("downloading {}", dest.display()))?;
-                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    let label = entry
-                        .name
-                        .clone()
-                        .or_else(|| dest.file_name().map(|f| f.to_string_lossy().into_owned()))
-                        .unwrap_or_default();
-                    on(Progress { done: n, total, label });
-                    anyhow::Ok(())
+        let done = Mutex::new(0);
+        let finished = &|entry: &Entry, dest: &Path| {
+            let file = || dest.file_name().map(|f| f.to_string_lossy().into_owned());
+            let label = entry.name.clone().or_else(file).unwrap_or_default();
+            // Reported under the lock, so that the numbers arrive in order.
+            let mut done = done.lock().unwrap();
+            *done += 1;
+            on(Progress { done: *done, total, label });
+        };
+        let (small, big): (Vec<_>, Vec<_>) = items.into_iter().partition(|(e, _)| e.size <= SMALL_FILE);
+        let missing: Vec<_> = small
+            .into_par_iter()
+            .filter_map(|(entry, dest)| match self.copy_stored(&entry, &dest) {
+                Ok(true) => {
+                    finished(&entry, &dest);
+                    None
                 }
+                Ok(false) => Some(Ok((entry, dest))),
+                Err(e) => Some(Err(e.context(format!("writing {}", dest.display())))),
+            })
+            .collect::<Result<_>>()?;
+        stream::iter(missing.into_iter().chain(big))
+            .map(|(entry, dest)| async move {
+                self.fetch_to(&entry, &dest).await.with_context(|| format!("downloading {}", dest.display()))?;
+                finished(&entry, &dest);
+                anyhow::Ok(())
             })
             .buffer_unordered(8)
             .try_collect::<()>()

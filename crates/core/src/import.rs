@@ -247,12 +247,7 @@ fn staging_path() -> PathBuf {
 }
 
 fn copy_blobs(from: &ObjectStore, to: &ObjectStore, tree: &Tree) -> Result<()> {
-    for e in tree.files.values().filter(|e| e.source.is_none()) {
-        if from.has(&e.hash) {
-            to.put_verified(&e.hash, &from.get(&e.hash)?)?;
-        }
-    }
-    Ok(())
+    repo::each_object(tree, |hash, _| if from.has(hash) { to.put_verified(hash, &from.get(hash)?) } else { Ok(()) })
 }
 
 /// Downloads and imports the newest (or a given) version of a Modrinth modpack.

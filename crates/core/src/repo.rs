@@ -5,7 +5,7 @@
 
 use crate::{
     diff::{self, TreeDiff},
-    fetch::{Fetcher, OnProgress},
+    fetch::{Fetcher, OnProgress, SMALL_FILE},
     hash::{self, sha512_file},
     instance,
     merge::{self, Conflict, MergeResult},
@@ -610,11 +610,7 @@ impl Repo {
         self.identify(&first).await?;
         let tree = self.scan()?;
         let game = self.game_dir();
-        for (path, e) in &tree.files {
-            if e.source.is_none() {
-                self.store.put_file(&e.hash, &game.join(path))?;
-            }
-        }
+        each_object(&tree, |hash, path| self.store.put_file(hash, &game.join(path)))?;
         let tree_id = self.store.put_json(&tree)?;
         let head = self.head_commit()?;
         let merge_head = fs::read_to_string(self.dot.join("MERGE_HEAD")).ok().map(|s| s.trim().to_string());
@@ -881,6 +877,17 @@ impl Repo {
         out.dedup();
         Ok(out)
     }
+}
+
+/// Calls `write` with the hash and a path of every object in `tree` that has no download source.
+/// Small files go in parallel (see [`SMALL_FILE`]).
+pub(crate) fn each_object(tree: &Tree, write: impl Fn(&str, &str) -> Result<()> + Sync) -> Result<()> {
+    // Files with the same content share an object, which two threads must not write at once.
+    let objects: HashMap<&str, (&str, u64)> =
+        tree.files.iter().filter(|(_, e)| e.source.is_none()).map(|(p, e)| (e.hash.as_str(), (p.as_str(), e.size))).collect();
+    let (small, big): (Vec<_>, Vec<_>) = objects.into_iter().partition(|(_, (_, size))| *size <= SMALL_FILE);
+    small.par_iter().try_for_each(|(hash, (path, _))| write(hash, path))?;
+    big.iter().try_for_each(|(hash, (path, _))| write(hash, path))
 }
 
 fn prune_empty_dirs(root: &Path) {
