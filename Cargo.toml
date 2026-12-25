@@ -11,7 +11,6 @@ repository = "https://github.com/RealDoc06/beaconsync"
 [workspace.dependencies]
 beacon-core = { path = "crates/core" }
 anyhow = "1"
-thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }

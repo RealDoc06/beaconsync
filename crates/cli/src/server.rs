@@ -586,7 +586,6 @@ async fn switch(dir: &Path, query: &str) -> Result<()> {
     }
 }
 
-/// `server-port` from `server.properties`.
 /// A non-empty `key=value` setting from the server's `server.properties`.
 fn property(dir: &Path, key: &str) -> Option<String> {
     let props = fs::read_to_string(dir.join("server.properties")).ok()?;
@@ -1097,7 +1096,6 @@ fn console_pipe(dir: &Path, tx: mpsc::Sender<String>) -> Result<()> {
     Ok(())
 }
 
-/// Writes a command to the local console pipe. False when no supervisor listens.
 /// How long `beacon server cmd` shows the server's output for after sending a command.
 const REPLY_WAIT: Duration = Duration::from_millis(1500);
 
@@ -1113,6 +1111,7 @@ fn log_since(log: &Path, from: u64) -> String {
     out
 }
 
+/// Writes a command to the local console pipe. False when no supervisor listens.
 fn send_local(dir: &Path, command: &str) -> bool {
     #[cfg(unix)]
     {

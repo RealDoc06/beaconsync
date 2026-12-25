@@ -302,16 +302,6 @@ impl Repo {
         Ok(())
     }
 
-    pub fn rename_branch(&self, from: &str, to: &str) -> Result<()> {
-        let commit = self.branch_commit(from)?.context("no such branch")?;
-        self.set_branch(to, &commit)?;
-        fs::remove_file(self.ref_path(from)?)?;
-        if self.head()? == Head::Branch(from.into()) {
-            fs::write(self.dot.join("HEAD"), format!("ref: refs/heads/{to}\n"))?;
-        }
-        Ok(())
-    }
-
     /// Resolves a branch name, `HEAD`, or a (prefix of a) commit id.
     pub fn resolve(&self, rev: &str) -> Result<String> {
         if rev == "HEAD" {
@@ -798,14 +788,6 @@ impl Repo {
     /// Writes a downloaded tree + its commit into the local store (used by fetch and joins).
     pub fn store_tree(&self, tree: &Tree) -> Result<String> {
         self.store.put_json(tree)
-    }
-
-    /// Adds files the app downloaded (e.g. a mod from Modrinth) with their metadata.
-    pub fn add_file(&self, rel: &str, bytes: &[u8], mut entry: Entry) -> Result<()> {
-        entry.hash = hash::sha512(bytes);
-        entry.size = bytes.len() as u64;
-        write_atomic(&self.game_dir().join(rel), bytes)?;
-        self.stage([entry])
     }
 
     /// Toggles a mod on or off by renaming it with the `.disabled` suffix.

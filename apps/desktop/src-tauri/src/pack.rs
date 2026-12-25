@@ -283,7 +283,6 @@ pub async fn delete_branch(path: String, name: String) -> Res<()> {
     Ok(open(&path)?.delete_branch(&name)?)
 }
 
-/// Merges a branch into the current one. Returns conflicts for the user to pick.
 /// Result of merging a branch; `fast_forward` means nothing needs saving.
 #[derive(serde::Serialize)]
 pub struct Merged {
@@ -291,6 +290,7 @@ pub struct Merged {
     fast_forward: bool,
 }
 
+/// Merges a branch into the current one. Returns conflicts for the user to pick.
 #[tauri::command]
 pub async fn merge_branch(app: AppHandle, path: String, name: String) -> Res<Merged> {
     let r = open(&path)?.merge(&name, &progress(&app)).await?;

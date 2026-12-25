@@ -189,22 +189,6 @@ pub async fn mrpack_tree(path: &Path, store: &ObjectStore) -> Result<(MrIndex, T
     Ok((index, tree))
 }
 
-/// Creates a new instance + repo from a tree and saves the first version.
-pub async fn materialize(
-    dir: &Path,
-    config: PackConfig,
-    tree: &Tree,
-    message: &str,
-    author: &str,
-    on: OnProgress<'_>,
-) -> Result<Repo> {
-    instance::create(dir, &config.name, &tree.minecraft, &tree.loader)?;
-    let repo = Repo::init(dir, config)?;
-    repo.checkout_tree(tree, None, on).await?;
-    repo.commit(message, author).await?;
-    Ok(repo)
-}
-
 /// Imports a `.mrpack`. When `upstream` is known (installed from Modrinth) it is recorded so
 /// the pack can later pull new modpack versions.
 pub async fn import_mrpack(

@@ -116,9 +116,6 @@ pub struct Version {
     pub files: Vec<VersionFile>,
     #[serde(default)]
     pub dependencies: Vec<Dependency>,
-    pub date_published: String,
-    #[serde(default)]
-    pub changelog: Option<String>,
 }
 
 impl Version {
@@ -291,8 +288,6 @@ pub async fn check_updates(files: &[(String, Entry)], minecraft: &str, loader: L
     Ok(out)
 }
 
-/// Picks a version (explicit id, or newest compatible) and resolves required dependencies
-/// that are not installed yet. Returns `(folder/filename, entry)` pairs to download.
 /// Projects whose name matches `query`, for "did you mean" hints after a mistyped slug.
 pub async fn suggest(query: &str, minecraft: &str, loader: LoaderKind) -> Vec<SearchHit> {
     let q = SearchQuery {
@@ -311,6 +306,8 @@ pub fn is_not_found(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(|r| r.status() == Some(reqwest::StatusCode::NOT_FOUND)))
 }
 
+/// Picks a version (explicit id, or newest compatible) and resolves required dependencies
+/// that are not installed yet. Returns `(folder/filename, entry)` pairs to download.
 pub async fn resolve_install(
     project_or_version: &str,
     explicit_version: bool,
