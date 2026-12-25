@@ -384,6 +384,29 @@ async fn sharing_puts_saved_versions_on_the_hub_without_a_release() {
 }
 
 #[tokio::test]
+async fn first_push_uploads_every_object_big_and_small() {
+    use beacon_core::{instance, ops, repo};
+    let (tmp, base) = start().await;
+    let register = Credentials { username: "doc".into(), password: "longpassword".into() };
+    let hub = Hub::new(&base, Some(Hub::new(&base, None).register(&register).await.unwrap().token));
+    let dir = tmp.path().join("pack");
+    instance::create(&dir, "Pack", "1.21.1", &Loader::default()).unwrap();
+    let repo = repo::Repo::init(&dir, repo::local_config("Pack")).unwrap();
+    std::fs::create_dir_all(repo.game_dir().join("config")).unwrap();
+    for i in 0..100 {
+        std::fs::write(repo.game_dir().join(format!("config/{i}.toml")), format!("id = {i}")).unwrap();
+    }
+    for i in 0..6u8 {
+        std::fs::write(repo.game_dir().join(format!("config/big{i}.dat")), vec![i; 300 * 1024]).unwrap();
+    }
+    let tip = repo.commit("v1", "doc").await.unwrap();
+    ops::share(&repo, &hub).await.unwrap();
+    let objects = repo.objects_for(&[tip]).unwrap();
+    assert_eq!(objects.len(), 108, "a commit, a tree and 106 files");
+    assert!(hub.missing(objects).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn owners_edit_their_pack_on_another_machine_and_roll_back_by_release_name() {
     use beacon_core::{
         fetch::no_progress,
