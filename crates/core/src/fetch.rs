@@ -136,6 +136,11 @@ pub async fn download(url: &str, expected: &str, dest: &Path) -> Result<()> {
 /// Downloads `url` to `dest` without a known hash and returns the SHA-512.
 pub async fn download_unverified(url: &str, dest: &Path) -> Result<String> {
     let bytes = crate::http().get(url).send().await?.error_for_status()?.bytes().await?;
-    crate::store::write_atomic(dest, &bytes)?;
-    Ok(hash::sha512(&bytes))
+    let dest = dest.to_path_buf();
+    // Off the async task, so that parallel downloads don't wait for each other's disk writes.
+    tokio::task::spawn_blocking(move || {
+        crate::store::write_atomic(&dest, &bytes)?;
+        Ok(hash::sha512(&bytes))
+    })
+    .await?
 }

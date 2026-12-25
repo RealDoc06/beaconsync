@@ -9,6 +9,7 @@ use crate::{
     store::ObjectStore,
 };
 use anyhow::{Context, Result, bail};
+use futures::{StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::{
@@ -16,6 +17,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -351,23 +353,27 @@ pub async fn import_curseforge(file: &Path, root: &Path, cf: &CurseForge, author
         .map(|m| (m.id, m.name))
         .collect();
     let total = files.len();
-    let mut staged = vec![];
-    for (i, f) in files.into_iter().enumerate() {
-        let url = f.url();
-        let dest = game.join("mods").join(&f.file_name);
-        let sha512 =
-            crate::fetch::download_unverified(&url, &dest).await.with_context(|| format!("downloading {}", f.file_name))?;
-        let meta = repo::read_jar_meta(&dest).unwrap_or_default();
-        staged.push(Entry {
-            hash: sha512,
-            size: f.file_length,
-            side: meta.side.unwrap_or_default(),
-            name: names.get(&f.mod_id).cloned().or(meta.name),
-            version: meta.version.or(Some(f.display_name.clone())),
-            source: Some(Source::Curseforge { project: f.mod_id, file: f.id, url }),
-        });
-        on(crate::fetch::Progress { done: i + 1, total, label: f.display_name });
-    }
+    let done = AtomicUsize::new(0);
+    let staged: Vec<Entry> = stream::iter(files)
+        .map(|f| async {
+            let url = f.url();
+            let dest = game.join("mods").join(&f.file_name);
+            let hash =
+                crate::fetch::download_unverified(&url, &dest).await.with_context(|| format!("downloading {}", f.file_name))?;
+            let meta = repo::read_jar_meta(&dest).unwrap_or_default();
+            on(crate::fetch::Progress { done: done.fetch_add(1, Ordering::Relaxed) + 1, total, label: f.display_name.clone() });
+            anyhow::Ok(Entry {
+                hash,
+                size: f.file_length,
+                side: meta.side.unwrap_or_default(),
+                name: names.get(&f.mod_id).cloned().or(meta.name),
+                version: meta.version.or(Some(f.display_name)),
+                source: Some(Source::Curseforge { project: f.mod_id, file: f.id, url }),
+            })
+        })
+        .buffer_unordered(8)
+        .try_collect()
+        .await?;
     repo.stage(staged)?;
     repo.commit(&format!("Imported {} {}", manifest.name, manifest.version), author).await?;
     Ok(repo)
