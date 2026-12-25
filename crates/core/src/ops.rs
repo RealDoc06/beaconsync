@@ -10,6 +10,7 @@ use crate::{
     model::{Commit, Tree},
     repo::{PackConfig, Remote, Repo, Role, Upstream},
     sources::modrinth,
+    store::ObjectStore,
 };
 use anyhow::{Context, Result, bail};
 use futures::{StreamExt, TryStreamExt, stream};
@@ -19,26 +20,62 @@ use std::{
     path::Path,
 };
 
+/// Downloads one version's commit and tree into `store`, without the history behind it: all it
+/// takes to install that version or merge it in.
+pub async fn fetch_tree(hub: &Hub, store: &ObjectStore, commit: &str) -> Result<Tree> {
+    if !store.has(commit) {
+        store.put_verified(commit, &hub.get_object(commit).await?)?;
+    }
+    let c: Commit = store.get_json(commit)?;
+    if !store.has(&c.tree) {
+        store.put_verified(&c.tree, &hub.get_object(&c.tree).await?)?;
+    }
+    store.get_json(&c.tree)
+}
+
 /// Downloads a commit and its history (commits + trees, not blobs) into the local store.
 pub async fn fetch_commit(repo: &Repo, hub: &Hub, commit: &str) -> Result<()> {
     let mut queue = VecDeque::from([commit.to_string()]);
     let mut seen = HashSet::new();
-    while let Some(id) = queue.pop_front() {
-        if !seen.insert(id.clone()) {
-            continue;
+    let mut trees = HashSet::new();
+    let commits = async {
+        while let Some(id) = queue.pop_front() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            // Having a commit doesn't mean having what came before it: an earlier download may have
+            // been cut short.
+            if !repo.store.has(&id) {
+                repo.store.put_verified(&id, &hub.get_object(&id).await?)?;
+            }
+            let c: Commit = repo.read_commit(&id)?;
+            if !repo.store.has(&c.tree) {
+                trees.insert(c.tree);
+            }
+            queue.extend(c.parents);
         }
-        if !repo.store.has(&id) {
-            repo.store.put_verified(&id, &hub.get_object(&id).await?)?;
-        } else if repo.read_commit(&id).is_ok_and(|c| repo.store.has(&c.tree)) {
-            continue; // already have this part of history
-        }
-        let c: Commit = repo.read_commit(&id)?;
-        if !repo.store.has(&c.tree) {
-            repo.store.put_verified(&c.tree, &hub.get_object(&c.tree).await?)?;
-        }
-        queue.extend(c.parents);
+        Ok(())
     }
-    Ok(())
+    .await;
+    // Commits come one by one, since each names the one before it. Their trees don't have to. If a
+    // commit is missing, the ones after it still get theirs.
+    let trees = stream::iter(trees)
+        .map(|t| async move { repo.store.put_verified(&t, &hub.get_object(&t).await?) })
+        .buffer_unordered(8)
+        .try_collect()
+        .await;
+    commits.and(trees)
+}
+
+/// Installs a version to play while the ones before it arrive. Playing doesn't need those, so they
+/// can't fail the install: what is missing comes with the next update.
+async fn checkout_with_history(repo: &Repo, hub: &Hub, commit: &str, tree: &Tree, on: OnProgress<'_>) -> Result<()> {
+    let history = async {
+        if let Err(e) = fetch_commit(repo, hub, commit).await {
+            tracing::warn!("older versions not downloaded: {e:#}");
+        }
+    };
+    futures::join!(repo.checkout_tree(tree, None, on), history).0
 }
 
 /// Uploads everything reachable from the branch tip that the hub lacks, then moves the
@@ -214,8 +251,11 @@ pub async fn join(hub: &Hub, code: &str, root: &Path, how: JoinAs, author: &str,
     let name = if how == JoinAs::Fork { format!("{} (fork)", info.name) } else { info.name.clone() };
     let dir = instance::unique_dir(root, &name);
     let tmp = Repo::init(&dir, crate::repo::local_config(&name))?;
-    fetch_commit(&tmp, hub, &start).await?;
-    let tree: Tree = tmp.commit_tree(&start)?;
+    let tree = fetch_tree(hub, &tmp.store, &start).await?;
+    if how == JoinAs::Edit {
+        // Editors publish from the history and go back to old versions, so joining fails without it.
+        fetch_commit(&tmp, hub, &start).await?;
+    }
     instance::create(&dir, &name, &tree.minecraft, &tree.loader)?;
     let remote = || Remote { hub: hub.base.clone(), pack: info.id.clone(), code: info.code.clone(), branch: "main".into() };
     let config = match how {
@@ -238,7 +278,12 @@ pub async fn join(hub: &Hub, code: &str, root: &Path, how: JoinAs, author: &str,
         }
     };
     let repo = Repo::init(&dir, config)?;
-    repo.checkout_tree(&tree, None, on).await?;
+    if how == JoinAs::Play {
+        checkout_with_history(&repo, hub, &start, &tree, on).await?;
+    } else {
+        // An editor has the history already, and a copy starts its own.
+        repo.checkout_tree(&tree, None, on).await?;
+    }
     if let Err(e) = crate::companion::install(&repo).await {
         tracing::warn!("companion mod not installed: {e:#}");
     }
@@ -288,9 +333,8 @@ pub async fn update_subscribed(repo: &Repo, on: OnProgress<'_>) -> Result<Update
     };
     let remote = repo.config()?.remote.context("not linked")?;
     let hub = Hub::new(&remote.hub, None);
-    fetch_commit(repo, &hub, &commit).await?;
-    let tree = repo.commit_tree(&commit)?;
-    repo.checkout_tree(&tree, None, on).await?;
+    let tree = fetch_tree(&hub, &repo.store, &commit).await?;
+    checkout_with_history(repo, &hub, &commit, &tree, on).await?;
     repo.set_branch(&remote.branch, &commit)?;
     std::fs::write(repo.root.join(".beacon/HEAD"), format!("ref: refs/heads/{}\n", remote.branch))?;
     Ok(UpdateInfo { available: false, ..info })
@@ -349,9 +393,8 @@ pub async fn pull_upstream(repo: &Repo, on: OnProgress<'_>) -> Result<MergeResul
         Upstream::Beacon { hub, code, name, .. } => {
             let h = Hub::new(&hub, None);
             let latest = h.public_pack(&code).await?.latest.context("upstream has no releases")?;
-            fetch_commit(repo, &h, &latest.commit).await?;
+            let theirs = fetch_tree(&h, &repo.store, &latest.commit).await?;
             let tree_id = repo.read_commit(&latest.commit)?.tree;
-            let theirs = repo.read_tree(&tree_id)?;
             let next = Upstream::Beacon { hub, code, name, commit: latest.commit, base_tree: tree_id };
             repo.merge_upstream(&theirs, next, on).await
         }

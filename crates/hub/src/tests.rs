@@ -422,3 +422,95 @@ async fn owners_edit_their_pack_on_another_machine_and_roll_back_by_release_name
     ops::rollback(&other, Some(&hub), "1.0", "doc", &no_progress).await.unwrap();
     assert_eq!(read(), "1");
 }
+
+#[tokio::test]
+async fn forks_download_only_the_versions_they_use() {
+    use beacon_core::{
+        fetch::no_progress,
+        instance,
+        ops::{self, JoinAs},
+        repo,
+    };
+    let (tmp, base) = start().await;
+    let register = Credentials { username: "doc".into(), password: "longpassword".into() };
+    let hub = Hub::new(&base, Some(Hub::new(&base, None).register(&register).await.unwrap().token));
+    let dir = tmp.path().join("pack");
+    instance::create(&dir, "Pack", "1.21.1", &Loader::default()).unwrap();
+    let owner = repo::Repo::init(&dir, repo::local_config("Pack")).unwrap();
+    let save = async |name: &str| {
+        std::fs::create_dir_all(owner.game_dir().join("config")).unwrap();
+        std::fs::write(owner.game_dir().join("config").join(name), name).unwrap();
+        owner.commit(name, "doc").await.unwrap()
+    };
+
+    let old = save("a").await;
+    let first = save("b").await;
+    ops::publish(&owner, &hub, "1.0", "").await.unwrap();
+    let code = owner.config().unwrap().remote.unwrap().code;
+    let fork = ops::join(&hub, &code, &tmp.path().join("fork"), JoinAs::Fork, "eve", &no_progress).await.unwrap();
+    assert!(fork.store.has(&first) && !fork.store.has(&old), "the version it copies, not the ones before");
+    assert_eq!(fork.log("HEAD", 10).unwrap().len(), 1, "a copy has its own history");
+
+    // Several versions later, the merge still has the right base: local edits stay, nothing conflicts.
+    std::fs::write(fork.game_dir().join("config/mine"), "mine").unwrap();
+    fork.commit("mine", "eve").await.unwrap();
+    let skipped = save("c").await;
+    save("d").await;
+    ops::publish(&owner, &hub, "1.1", "").await.unwrap();
+    assert!(ops::check_upstream(&fork).await.unwrap().available);
+    assert!(ops::pull_upstream(&fork, &no_progress).await.unwrap().conflicts.is_empty());
+    fork.commit("pulled", "eve").await.unwrap();
+    assert!(["a", "b", "c", "d", "mine"].iter().all(|f| fork.game_dir().join("config").join(f).is_file()));
+    assert!(!fork.store.has(&skipped));
+    assert!(!ops::check_upstream(&fork).await.unwrap().available);
+}
+
+#[tokio::test]
+async fn joining_brings_the_history_even_after_a_cut_short_download() {
+    use beacon_core::{
+        fetch::no_progress,
+        instance,
+        ops::{self, JoinAs},
+        repo,
+        store::ObjectStore,
+    };
+    let (tmp, base) = start().await;
+    let register = Credentials { username: "doc".into(), password: "longpassword".into() };
+    let hub = Hub::new(&base, Some(Hub::new(&base, None).register(&register).await.unwrap().token));
+    let dir = tmp.path().join("pack");
+    instance::create(&dir, "Pack", "1.21.1", &Loader::default()).unwrap();
+    let owner = repo::Repo::init(&dir, repo::local_config("Pack")).unwrap();
+    std::fs::create_dir_all(owner.game_dir().join("config")).unwrap();
+    let mut versions = vec![];
+    for i in 0..4 {
+        std::fs::write(owner.game_dir().join("config/a.toml"), "x".repeat(i)).unwrap();
+        versions.push(owner.commit(&format!("v{i}"), "doc").await.unwrap());
+    }
+    ops::publish(&owner, &hub, "1.0", "").await.unwrap();
+    let code = owner.config().unwrap().remote.unwrap().code;
+    for how in [JoinAs::Play, JoinAs::Edit] {
+        let joined = ops::join(&hub, &code, &tmp.path().join(format!("{how:?}")), how, "doc", &no_progress).await.unwrap();
+        assert_eq!(joined.log("HEAD", 10).unwrap().len(), 4, "{how:?}");
+        // A connection lost after the newest version leaves this behind; the next pull fills it in.
+        for id in &versions[..3] {
+            std::fs::remove_file(joined.store.path(id)).unwrap();
+        }
+        assert_eq!(joined.log("HEAD", 10).unwrap().len(), 1);
+        ops::pull(&joined, &hub, &no_progress).await.unwrap();
+        assert_eq!(joined.log("HEAD", 10).unwrap().len(), 4, "{how:?}");
+    }
+
+    // Players can join and update even if the hub no longer has an old version. They get the others.
+    std::fs::remove_file(ObjectStore::new(tmp.path().join("objects")).path(&versions[0])).unwrap();
+    let late = ops::join(&hub, &code, &tmp.path().join("late"), JoinAs::Play, "eve", &no_progress).await.unwrap();
+    assert!(versions[1..].iter().all(|v| late.commit_tree(v).is_ok()));
+    // Editors would miss it, so they are told and nothing is installed.
+    let desk = tmp.path().join("desk");
+    assert!(ops::join(&hub, &code, &desk, JoinAs::Edit, "doc", &no_progress).await.is_err());
+    assert!(instance::list(&[desk]).is_empty());
+    std::fs::write(owner.game_dir().join("config/a.toml"), "new").unwrap();
+    owner.commit("v4", "doc").await.unwrap();
+    ops::publish(&owner, &hub, "1.1", "").await.unwrap();
+    ops::update_subscribed(&late, &no_progress).await.unwrap();
+    assert_eq!(std::fs::read_to_string(late.game_dir().join("config/a.toml")).unwrap(), "new");
+}

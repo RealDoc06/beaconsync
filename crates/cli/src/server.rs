@@ -19,8 +19,8 @@ use beacon_core::{
     hash::short,
     hub::Hub,
     import,
-    model::{Commit, Tree},
-    ops,
+    model::Tree,
+    ops::{self, fetch_tree},
     server::{self as srv, ServerConfig},
     settings::Settings,
     store::ObjectStore,
@@ -304,18 +304,6 @@ async fn report(hub: &Option<Hub>, deployment: Option<String>, status: &str, mes
     {
         tracing::warn!("report failed: {e:#}");
     }
-}
-
-/// Downloads a commit's tree from the hub into the server's object cache.
-async fn fetch_tree(hub: &Hub, store: &ObjectStore, commit: &str) -> Result<Tree> {
-    if !store.has(commit) {
-        store.put_verified(commit, &hub.get_object(commit).await?)?;
-    }
-    let c: Commit = store.get_json(commit)?;
-    if !store.has(&c.tree) {
-        store.put_verified(&c.tree, &hub.get_object(&c.tree).await?)?;
-    }
-    store.get_json(&c.tree)
 }
 
 /// Puts a `beacon` binary next to the server so services and containers run a stable path.
