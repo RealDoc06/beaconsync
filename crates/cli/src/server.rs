@@ -217,7 +217,12 @@ pub async fn run(cmd: ServerCmd, global_dir: Option<PathBuf>) -> Result<()> {
             import(pick(path)?, pack_name, mc, loader, &release, into, setup).await
         }
         ServerCmd::Switch { pack, path } => switch(&pick(path)?, &pack).await,
-        ServerCmd::Run { path } => supervise(pick(path)?).await,
+        ServerCmd::Run { path } => {
+            supervise(pick(path)?).await?;
+            // Not by returning, which waits for the blocked read in `stdin_loop`. In a container that one
+            // never ends, so `docker stop` would wait its two minutes and then kill us.
+            std::process::exit(0)
+        }
         ServerCmd::Update { path } => update_once(&pick(path)?).await,
         ServerCmd::Status { path } => status(&pick(path)?).await,
         ServerCmd::Rollback { path } => rollback(&pick(path)?).await,
