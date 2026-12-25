@@ -2,8 +2,8 @@
 //!
 //! `beacon server run` is the heart of service and docker modes: it runs Minecraft as a child
 //! process, restarts it when it crashes, long polls the hub and applies new releases
-//! (announce, stop, back up, update, restart, report). It also streams the console to the hub
-//! and carries out owner actions (commands, start/stop, backups) sent from the app or CLI.
+//! (download, announce, stop, back up, update, restart, report). It also streams the console to
+//! the hub and carries out owner actions (commands, start/stop, backups) sent from the app or CLI.
 
 use crate::{
     backups, selfupdate,
@@ -38,6 +38,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
     sync::mpsc,
+    task::JoinSet,
 };
 
 #[derive(Subcommand)]
@@ -1189,6 +1190,7 @@ async fn supervise(dir: PathBuf) -> Result<()> {
         .await;
     push_state(&agent, &dir, true).await;
     let mut crashes: VecDeque<Instant> = VecDeque::new();
+    let mut pending = Pending::default();
 
     loop {
         #[cfg(unix)]
@@ -1211,11 +1213,27 @@ async fn supervise(dir: PathBuf) -> Result<()> {
                 report(&agent, None, "running", "restarted after a crash", cfg.commit.clone()).await;
                 push_state(&agent, &dir, true).await;
             }
+            // Downloads run next to this loop, which has to keep answering crashes, commands and
+            // `docker stop`. A newer version replaces the one that is still downloading.
             Some(target) = targets.recv() => {
+                pending.cancel(&dir).await;
+                pending.stay_stopped = false;
                 let hub = agent.clone().context("no hub")?;
-                apply_update(&dir, &mut cfg, &store, &hub, target, mc.take()).await;
-                mc = Some(Mc::start(&dir, &cfg)?);
-                push_state(&agent, &dir, true).await;
+                // Not "applying" yet: players who leave now aren't waiting for the server to come back.
+                let status = if mc.is_some() { "running" } else { "stopped" };
+                report(&agent, None, status, format!("downloading {}", target.release_name), cfg.commit.clone()).await;
+                pending.download.spawn(download(dir.clone(), store.clone(), hub, target));
+            }
+            Some(done) = pending.download.join_next() => {
+                if let Ok(Some(ready)) = done {
+                    let hub = agent.clone().context("no hub")?;
+                    let stay_stopped = pending.stay_stopped && mc.is_none();
+                    apply_update(&dir, &mut cfg, &store, &hub, ready, mc.take(), stay_stopped).await;
+                    if !stay_stopped {
+                        mc = Some(Mc::start(&dir, &cfg)?);
+                    }
+                    push_state(&agent, &dir, !stay_stopped).await;
+                }
             }
             Some(a) = actions.recv() => {
                 if let ServerAction::Update(version) = a {
@@ -1227,7 +1245,7 @@ async fn supervise(dir: PathBuf) -> Result<()> {
                         mc = Some(Mc::start(&dir, &cfg)?);
                     }
                     report(&agent, None, "running", format!("beacon update failed: {e:#}"), cfg.commit.clone()).await;
-                } else if let Err(e) = act(&dir, &mut cfg, &agent, &mut mc, a).await {
+                } else if let Err(e) = act(&dir, &mut cfg, &agent, &mut mc, &mut pending, a).await {
                     say(format!("failed: {e:#}"));
                 }
                 push_state(&agent, &dir, mc.is_some()).await;
@@ -1273,8 +1291,18 @@ pub(crate) fn size(bytes: u64) -> String {
 }
 
 /// Carries out an owner's action from the app or CLI.
-async fn act(dir: &Path, cfg: &mut ServerConfig, agent: &Option<Hub>, mc: &mut Option<Mc>, a: ServerAction) -> Result<()> {
+async fn act(
+    dir: &Path,
+    cfg: &mut ServerConfig,
+    agent: &Option<Hub>,
+    mc: &mut Option<Mc>,
+    pending: &mut Pending,
+    a: ServerAction,
+) -> Result<()> {
     let release = cfg.release_name.clone().unwrap_or_default();
+    if matches!(a, ServerAction::Stop | ServerAction::Restart) {
+        pending.stay_stopped = true;
+    }
     match a {
         ServerAction::Command(c) => {
             let m = mc.as_mut().context("Minecraft is stopped; start it first")?;
@@ -1325,6 +1353,7 @@ async fn act(dir: &Path, cfg: &mut ServerConfig, agent: &Option<Hub>, mc: &mut O
             let d = dir.to_path_buf();
             let plan = tokio::task::spawn_blocking(move || backups::plan(&d, &id)).await??;
             say(format!("restoring {}", plan.id()));
+            pending.stay_stopped = true;
             if let Some(mut m) = mc.take() {
                 m.send("say [BeaconSync] Restoring a backup, back in a minute").await;
                 tokio::time::sleep(Duration::from_secs(3)).await;
@@ -1348,8 +1377,24 @@ async fn act(dir: &Path, cfg: &mut ServerConfig, agent: &Option<Hub>, mc: &mut O
                 backups::prune(&d);
                 Ok(Ok(()))
             })
-            .await??;
+            .await
+            .map_err(anyhow::Error::from)
+            .flatten();
+            if restored.is_err() {
+                // No update on top of a half restored server: its backup could push out the safety one.
+                pending.cancel(dir).await;
+                // The first report cancels the deploy on the hub, the second one shows the failure.
+                for status in ["rolledback", "failed"] {
+                    let message = "restoring a backup failed, Minecraft stays stopped";
+                    report(agent, None, status, message, cfg.commit.clone()).await;
+                }
+            }
+            let restored = restored?;
             *cfg = ServerConfig::load(dir)?;
+            // Restoring another version cancels the pending deploy on the hub, so its download too.
+            if cfg.commit != before {
+                pending.cancel(dir).await;
+            }
             *mc = Some(Mc::start(dir, cfg)?);
             restored?;
             let now = cfg.release_name.clone().unwrap_or_default();
@@ -1432,15 +1477,61 @@ fn restart_into(staged: selfupdate::Staged) -> Result<std::convert::Infallible> 
     }
 }
 
-/// Announces, stops Minecraft, backs up, applies the new version and reports. On failure
+/// The deploy that is downloading while Minecraft keeps running.
+#[derive(Default)]
+struct Pending {
+    download: JoinSet<Option<(AgentTarget, Tree)>>,
+    /// Minecraft was stopped after the deploy. If it still is once the download is done, the update
+    /// leaves it stopped. One that was stopped before the deploy is started.
+    stay_stopped: bool,
+}
+
+impl Pending {
+    async fn cancel(&mut self, dir: &Path) {
+        self.download.shutdown().await;
+        srv::drop_prefetched(dir);
+    }
+}
+
+/// Downloads a new version while Minecraft keeps running. One that can't be downloaded is reported
+/// and changes nothing.
+async fn download(dir: PathBuf, store: ObjectStore, hub: Hub, t: AgentTarget) -> Option<(AgentTarget, Tree)> {
+    say(format!("downloading {} ({})", t.release_name, short(&t.commit)));
+    // An earlier download may have been cut short.
+    srv::drop_prefetched(&dir);
+    let result: Result<Tree> = async {
+        let tree = fetch_tree(&hub, &store, &t.commit).await?;
+        let fetcher = Fetcher::new(Some(store), Some(hub.base.clone()));
+        srv::prefetch(&dir, &tree, &fetcher, &log_progress).await?;
+        Ok(tree)
+    }
+    .await;
+    match result {
+        Ok(tree) => Some((t, tree)),
+        Err(e) => {
+            say(format!("update failed: {e:#}"));
+            report(&Some(hub), Some(t.deployment), "failed", format!("update failed: {e:#}"), None).await;
+            None
+        }
+    }
+}
+
+/// Announces, stops Minecraft, backs up, applies the downloaded version and reports. On failure
 /// the backup is restored so the server comes back on the previous version.
-async fn apply_update(dir: &Path, cfg: &mut ServerConfig, store: &ObjectStore, hub: &Hub, t: AgentTarget, mc: Option<Mc>) {
+async fn apply_update(
+    dir: &Path,
+    cfg: &mut ServerConfig,
+    store: &ObjectStore,
+    hub: &Hub,
+    (t, tree): (AgentTarget, Tree),
+    mc: Option<Mc>,
+    stay_stopped: bool,
+) {
     let agent = Some(hub.clone());
     let dep = Some(t.deployment.clone());
     say(format!("deploying {} ({})", t.release_name, short(&t.commit)));
     report(&agent, dep.clone(), "applying", format!("updating to {}", t.release_name), cfg.commit.clone()).await;
     let result: Result<()> = async {
-        let tree = fetch_tree(hub, store, &t.commit).await?;
         if let Some(mut m) = mc {
             m.send(&format!("say [BeaconSync] Updating to {} in 30 seconds", t.release_name)).await;
             tokio::time::sleep(Duration::from_secs(20)).await;
@@ -1454,9 +1545,11 @@ async fn apply_update(dir: &Path, cfg: &mut ServerConfig, store: &ObjectStore, h
     match result {
         Ok(()) => {
             say(format!("now on {}", t.release_name));
-            report(&agent, dep, "done", format!("running {}", t.release_name), cfg.commit.clone()).await;
+            let (status, state) = if stay_stopped { ("stopped", "updated to") } else { ("done", "running") };
+            report(&agent, dep, status, format!("{state} {}", t.release_name), cfg.commit.clone()).await;
         }
         Err(e) => {
+            srv::drop_prefetched(dir);
             say(format!("update failed: {e:#}"));
             report(&agent, dep, "failed", format!("update failed: {e:#}"), cfg.commit.clone()).await;
         }
@@ -1471,6 +1564,7 @@ async fn apply_with_backup(
     tree: &Tree,
     t: &AgentTarget,
 ) -> Result<()> {
+    tree.validate()?;
     say("backing up");
     let (d, note) = (dir.to_path_buf(), format!("before {}", t.release_name));
     let backup = tokio::task::spawn_blocking(move || backups::create(&d, &note)).await??;
@@ -1486,6 +1580,12 @@ async fn apply_with_backup(
     .await;
     if let Err(e) = applied {
         say("restoring the backup");
+        // The restore only deletes the files on the server's list. The new ones aren't on it yet if
+        // applying them stopped halfway.
+        let listed = srv::applied_tree(dir).unwrap_or_default();
+        for path in srv::server_tree(tree).files.keys().filter(|p| !listed.files.contains_key(*p)) {
+            fs::remove_file(dir.join(path)).ok();
+        }
         let d = dir.to_path_buf();
         tokio::task::spawn_blocking(move || backups::restore(&d, &backup.id)).await??;
         *cfg = ServerConfig::load(dir)?;
@@ -1724,5 +1824,77 @@ async fn backups_cmd(t: Target, global_dir: Option<PathBuf>, action: Option<Back
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use beacon_core::{
+        fetch::no_progress,
+        model::{Entry, Loader},
+    };
+
+    fn new_server(test: &str) -> (PathBuf, ServerConfig) {
+        let dir = std::env::temp_dir().join(format!("beacon-{test}-{}", std::process::id()));
+        fs::create_dir_all(dir.join("world")).unwrap();
+        fs::write(dir.join("server.properties"), "level-name=world\n").unwrap();
+        let cfg = ServerConfig {
+            format: 1,
+            name: "s".into(),
+            mode: ServerMode::Plain,
+            address: "mc:25565".into(),
+            hub: None,
+            pack_code: None,
+            server_id: None,
+            token: None,
+            memory_mb: 1024,
+            jvm_args: vec![],
+            java: "java".into(),
+            start: vec![],
+            commit: None,
+            release_name: None,
+            installed: None,
+        };
+        cfg.save(&dir).unwrap();
+        (dir, cfg)
+    }
+
+    #[tokio::test]
+    async fn a_refused_restore_is_no_stop() {
+        let (dir, mut cfg) = new_server("actions");
+        let mut pending = Pending::default();
+        let missing = ServerAction::Restore("missing".into());
+        assert!(act(&dir, &mut cfg, &None, &mut None, &mut pending, missing).await.is_err());
+        assert!(!pending.stay_stopped, "the update that is downloading starts the server");
+        act(&dir, &mut cfg, &None, &mut None, &mut pending, ServerAction::Stop).await.unwrap();
+        assert!(pending.stay_stopped);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_failed_update_leaves_nothing_of_the_new_version() {
+        let (dir, mut cfg) = new_server("update");
+        let store = ObjectStore::new(dir.join(".beacon/objects"));
+        let version = |paths: &[&str]| {
+            let mut t = Tree::new("1.21.1", Loader::default());
+            t.files =
+                paths.iter().map(|p| (p.to_string(), Entry::bare(store.put(p.as_bytes()).unwrap(), p.len() as u64))).collect();
+            t
+        };
+        let (old, new) = (version(&["mods/a-1.jar"]), version(&["mods/a-2.jar", "mods/b.jar"]));
+        let hub = Hub::new("http://127.0.0.1:9", None);
+        let fetcher = Fetcher::new(Some(store.clone()), None);
+        srv::apply_tree(&dir, &old, &fetcher, &no_progress).await.unwrap();
+
+        // A folder is in the way of the last file.
+        fs::create_dir_all(dir.join("mods/b.jar")).unwrap();
+        srv::prefetch(&dir, &new, &fetcher, &no_progress).await.unwrap();
+        let t =
+            AgentTarget { commit: String::new(), release: String::new(), release_name: "v2".into(), deployment: String::new() };
+        assert!(apply_with_backup(&dir, &mut cfg, &store, &hub, &new, &t).await.is_err());
+        assert!(dir.join("mods/a-1.jar").is_file() && !dir.join("mods/a-2.jar").exists());
+        assert!(srv::applied_tree(&dir).unwrap().files.contains_key("mods/a-1.jar"));
+        fs::remove_dir_all(dir).ok();
     }
 }

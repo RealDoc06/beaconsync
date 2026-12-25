@@ -10,7 +10,7 @@ use crate::{
     api::ServerMode,
     fetch::{Fetcher, OnProgress, Progress},
     hash,
-    model::{Loader, LoaderKind, Tree, client_only_path},
+    model::{Entry, Loader, LoaderKind, Tree, client_only_path},
     store::write_atomic,
 };
 use anyhow::{Context, Result, bail};
@@ -86,21 +86,66 @@ pub fn applied_tree(dir: &Path) -> Option<Tree> {
     serde_json::from_slice(&fs::read(applied_tree_path(dir)).ok()?).ok()
 }
 
+/// Where [`prefetch`] keeps the next version's files until [`apply_tree`] takes them. Backups leave
+/// out everything that starts with `.beacon/objects`.
+fn next_dir(dir: &Path) -> PathBuf {
+    dir.join(".beacon/objects-next")
+}
+
+/// Deletes what [`prefetch`] downloaded.
+pub fn drop_prefetched(dir: &Path) {
+    fs::remove_dir_all(next_dir(dir)).ok();
+}
+
+fn holds(file: &Path, e: &Entry) -> bool {
+    file.is_file() && hash::sha512_file(file).is_ok_and(|h| h == e.hash)
+}
+
+/// The files of `new` that the server doesn't have yet.
+fn outdated<'a>(dir: &Path, old: &Tree, new: &'a Tree) -> Vec<(&'a String, &'a Entry)> {
+    let current = |path: &String, e: &Entry| {
+        let dest = dir.join(path);
+        let unchanged = old.files.get(path).is_some_and(|o| o.hash == e.hash) && dest.is_file();
+        unchanged || holds(&dest, e)
+    };
+    new.files.iter().filter(|(path, e)| !current(path, e)).collect()
+}
+
+/// Downloads the files [`apply_tree`] will need without changing the server, so that it can keep
+/// running meanwhile.
+pub async fn prefetch(dir: &Path, tree: &Tree, fetcher: &Fetcher, on: OnProgress<'_>) -> Result<()> {
+    tree.validate()?;
+    let new = server_tree(tree);
+    let next = next_dir(dir);
+    let files = outdated(dir, &applied_tree(dir).unwrap_or_default(), &new);
+    let fetched = fetcher.fetch_many(files.into_iter().map(|(path, e)| (e.clone(), next.join(path))).collect(), on).await;
+    if fetched.is_err() {
+        drop_prefetched(dir);
+    }
+    fetched
+}
+
+/// Moves a file, or copies it when the two places are on different disks.
+fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(to.parent().unwrap_or(to))?;
+    fs::rename(from, to).or_else(|_| fs::copy(from, to).map(|_| ()))
+}
+
 /// Brings the server's pack files in line with `tree` (server side files only), leaving
 /// worlds and anything not managed by the pack alone.
 pub async fn apply_tree(dir: &Path, tree: &Tree, fetcher: &Fetcher, on: OnProgress<'_>) -> Result<()> {
     tree.validate()?;
     let new = server_tree(tree);
     let old = applied_tree(dir).unwrap_or_default();
+    let next = next_dir(dir);
     let mut fetch = vec![];
-    for (path, e) in &new.files {
-        let dest = dir.join(path);
-        let unchanged = old.files.get(path).is_some_and(|o| o.hash == e.hash) && dest.is_file();
-        let on_disk = !unchanged && dest.is_file() && hash::sha512_file(&dest).is_ok_and(|h| h == e.hash);
-        if !unchanged && !on_disk {
+    for (path, e) in outdated(dir, &old, &new) {
+        let (ready, dest) = (next.join(path), dir.join(path));
+        if !holds(&ready, e) || move_file(&ready, &dest).is_err() {
             fetch.push((e.clone(), dest));
         }
     }
+    drop_prefetched(dir);
     fetcher.fetch_many(fetch, on).await?;
     for path in old.files.keys().filter(|p| !new.files.contains_key(*p)) {
         fs::remove_file(dir.join(path)).ok();
