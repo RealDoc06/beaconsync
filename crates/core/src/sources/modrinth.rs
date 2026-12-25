@@ -254,7 +254,7 @@ pub async fn identify(hashes: &[String]) -> Result<HashMap<String, Entry>> {
         .collect())
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Update {
     /// Current path of the file being replaced.
     pub path: String,
