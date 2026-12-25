@@ -180,11 +180,13 @@ agent sends its backups and state again when it starts.
 2. Publish pushes objects + branch ref to the hub and creates a release.
 3. Deploy sets the target release on the chosen servers (one, several or all).
 4. Each server runs `beacon server run`, which supervises the Minecraft process and long polls
-   the hub. On a new target it warns players, stops the server, backs it up, applies the
-   new tree, restarts and reports back. BeaconSync backups go in `.beacon/backups` and are
-   pruned by the server's retention rule: the last 10 by default, or a count, total size and
-   age set from the app or CLI (`.beacon/backup-retention.json`, left out of backups). It also
-   lists world archives backup mods leave in `*backup*` folders.
+   the hub. On a new target it downloads the pack's new files while Minecraft keeps running, then
+   warns players, stops the server, backs it up, applies the new tree, restarts and reports back.
+   If one of them can't be downloaded, nothing changes. A newer version replaces the download.
+   BeaconSync backups go in `.beacon/backups` and are pruned by the server's retention rule: the
+   last 10 by default, or a count, total size and age set from the app or CLI
+   (`.beacon/backup-retention.json`, left out of backups). It also lists world archives backup
+   mods leave in `*backup*` folders.
 5. Players with the companion mod get an in-game toast, can compare their version with the
    server's and pull configs/resource packs live (mods are staged for the next restart).
 

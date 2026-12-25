@@ -249,6 +249,54 @@ async fn rolled_back_deploys_are_not_resent() {
 }
 
 #[tokio::test]
+async fn server_updates_download_before_anything_changes() {
+    use beacon_core::{
+        fetch::{Fetcher, no_progress},
+        hash::sha512,
+        model::{Entry, Source},
+        server,
+        store::ObjectStore,
+    };
+    let (tmp, base) = start().await;
+    let register = Credentials { username: "doc".into(), password: "longpassword".into() };
+    let hub = Hub::new(&base, Some(Hub::new(&base, None).register(&register).await.unwrap().token));
+    let mut tree = Tree::new("1.21.1", Loader::default());
+    // The hub stands in for the site mods are downloaded from. Two of them have the same content.
+    for (path, text) in [("mods/a.jar", "jar"), ("mods/b.jar", "jar"), ("config/a.toml", "one")] {
+        let hash = sha512(text.as_bytes());
+        hub.put_object(&hash, text.into()).await.unwrap();
+        let source = path.starts_with("mods/").then(|| Source::Url { url: format!("{base}/api/objects/{hash}") });
+        tree.files.insert(path.into(), Entry { source, ..Entry::bare(hash, text.len() as u64) });
+    }
+    let dir = tmp.path().join("server");
+    let store = ObjectStore::new(dir.join(".beacon/objects"));
+    let fetcher = Fetcher::new(Some(store.clone()), Some(base));
+    server::prefetch(&dir, &tree, &fetcher, &no_progress).await.unwrap();
+    assert!(!dir.join("mods").exists() && !dir.join("config").exists(), "the running server is left alone");
+
+    // With the hub's copies gone, applying only works from what was downloaded before.
+    std::fs::remove_dir_all(tmp.path().join("objects")).unwrap();
+    server::apply_tree(&dir, &tree, &fetcher, &no_progress).await.unwrap();
+    let read = |path: &str| std::fs::read_to_string(dir.join(path)).unwrap();
+    assert_eq!([read("mods/a.jar"), read("mods/b.jar"), read("config/a.toml")], ["jar", "jar", "one"]);
+
+    // Downloads left over from another version aren't used.
+    let mut config = |text: &str| {
+        tree.files.insert("config/a.toml".into(), Entry::bare(store.put(text.as_bytes()).unwrap(), text.len() as u64));
+        tree.clone()
+    };
+    server::prefetch(&dir, &config("two"), &fetcher, &no_progress).await.unwrap();
+    server::apply_tree(&dir, &config("three"), &fetcher, &no_progress).await.unwrap();
+    assert_eq!(read("config/a.toml"), "three");
+
+    // A version that can't be downloaded says so and leaves nothing behind.
+    let mut broken = config("four");
+    broken.files.insert("mods/gone.jar".into(), Entry::bare(sha512(b"gone"), 4));
+    assert!(server::prefetch(&dir, &broken, &fetcher, &no_progress).await.is_err());
+    assert!(!dir.join(".beacon/objects-next").exists());
+}
+
+#[tokio::test]
 async fn rollback_publishes_old_files_as_a_new_release_and_deploys_it() {
     use beacon_core::{fetch::no_progress, instance, model::LoaderKind, ops, repo};
     let (tmp, base) = start().await;
